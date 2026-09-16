@@ -1,4 +1,5 @@
 import { BoundEnv, Env } from './env';
+import { buildExecuteUrl, isRouteError, resolveRoute } from './router';
 import {
   BranchCreatedWebhookPayload,
   BranchDeletedWebhookPayload,
@@ -32,71 +33,102 @@ import {
   StarCreatedWebhookPayload,
   WikiWebhookPayload,
 } from './types';
-import { Sender, shortCommit, truncate } from './util';
+import { Sender, shortCommit, truncate, validateRequest } from './util';
 
 async function handleRequest(
   request: Request,
+  url: URL,
   env: BoundEnv,
 ): Promise<Response> {
   const event = request.headers.get('X-GitHub-Event');
   const contentType = request.headers.get('content-type');
-  if (event != null && contentType != null) {
-    /*if (!(await validateRequest(request, env.githubWebhookSecret))) {
-            return new Response('Invalid secret', { status: 403 });
-        }*/
-    let json: any;
-    if (contentType.includes('application/json')) {
-      json = await request.json();
-    } else if (contentType.includes('application/x-www-form-urlencoded')) {
-      json = JSON.parse((await request.formData()).get('payload') as string);
-    } else {
-      return new Response(`Unknown content type ${contentType}`, {
-        status: 400,
-      });
-    }
-
-    let embed = buildEmbed(json, event, env);
-    if (embed == null) {
-      return new Response('Webhook NO-OP', { status: 200 });
-    }
-
-    if (env.debugPaste) {
-      embed = await env.buildDebugPaste(embed);
-    }
-
-    const url = new URL(request.url);
-    let [hookId, hookToken] = (url.pathname + url.search)
-      .substring(1)
-      .split('/');
-
-    if (typeof hookToken == 'undefined') {
-      return new Response('Missing Webhook Authorization', { status: 400 });
-    }
-
-    const result = await fetch(
-      `https://discord.com/api/webhooks/${hookId}/${hookToken}`,
-      {
-        headers: {
-          'content-type': 'application/json;charset=UTF=8',
-        },
-        method: 'POST',
-        body: embed,
-      },
-    );
-
-    if (result.ok) {
-      return new Response(`disgit successfully executed webhook ${hookId}`, {
-        status: 200,
-      });
-    }
-
-    return new Response(
-      `Failed to send webhook ${hookId}: Got ${result.status} from discord: ${await result.text()}`,
-      { status: 400 },
-    );
-  } else {
+  if (event == null || contentType == null) {
     return new Response('Bad Request', { status: 400 });
   }
+
+  const route = resolveRoute(url.pathname, env);
+  if (isRouteError(route)) {
+    return new Response(route.message, { status: route.status });
+  }
+
+  // Read the body as text first: GitHub signs the bytes on the wire, so the
+  // signature has to be checked before anything parses or re-serializes them.
+  const body = await request.text();
+
+  if (route.secret != null) {
+    const signature = request.headers.get('X-Hub-Signature-256');
+    if (!(await validateRequest(body, signature, route.secret))) {
+      return new Response('Invalid signature', { status: 401 });
+    }
+  }
+
+  let json: any;
+  if (contentType.includes('application/json')) {
+    try {
+      json = JSON.parse(body);
+    } catch {
+      return new Response('Malformed JSON body', { status: 400 });
+    }
+  } else if (contentType.includes('application/x-www-form-urlencoded')) {
+    const payload = new URLSearchParams(body).get('payload');
+    if (payload == null) {
+      return new Response('Missing payload field', { status: 400 });
+    }
+    try {
+      json = JSON.parse(payload);
+    } catch {
+      return new Response('Malformed JSON payload', { status: 400 });
+    }
+  } else {
+    return new Response(`Unknown content type ${contentType}`, {
+      status: 400,
+    });
+  }
+
+  let embed = buildEmbed(json, event, route.env);
+  if (embed == null) {
+    return new Response('Webhook NO-OP', { status: 200 });
+  }
+
+  if (route.env.debugPaste) {
+    embed = await route.env.buildDebugPaste(embed);
+  }
+
+  const result = await fetch(buildExecuteUrl(route, url.searchParams), {
+    headers: {
+      'content-type': 'application/json;charset=UTF=8',
+    },
+    method: 'POST',
+    body: embed,
+  });
+
+  if (result.ok) {
+    return new Response(`disgit successfully executed ${route.label}`, {
+      status: 200,
+    });
+  }
+
+  // Discord's own error text is safe to relay (it names things like an archived
+  // or deleted thread), but the full body goes to the log, not the response.
+  const text = await result.text();
+  console.error(
+    `Failed to execute ${route.label}: ${result.status} from Discord: ${text}`,
+  );
+
+  let detail = '';
+  try {
+    const error = JSON.parse(text);
+    if (typeof error?.message === 'string') {
+      detail = `: ${error.message}${error.code != null ? ` (code ${error.code})` : ''}`;
+    }
+  } catch {
+    // Non-JSON error body; the status alone will have to do.
+  }
+
+  return new Response(
+    `Failed to execute ${route.label}: Discord returned ${result.status}${detail}`,
+    { status: 502 },
+  );
 }
 
 function buildEmbed(json: any, event: string, env: BoundEnv): string | null {
@@ -1038,8 +1070,8 @@ function buildWiki(json: WikiWebhookPayload, env: BoundEnv): string | null {
 function handleError(error: any): Response {
   console.error('Uncaught error:', error);
 
-  const { stack } = error;
-  return new Response(stack || error, {
+  // Endpoints are named and guessable now, so stack traces stay in the log.
+  return new Response('Internal Server Error', {
     status: 500,
     headers: {
       'Content-Type': 'text/plain;charset=UTF-8',
@@ -1058,7 +1090,11 @@ export default {
       return new Response('OK', { status: 200 });
     }
 
-    const bound = new BoundEnv(env);
-    return handleRequest(request, bound).catch(handleError);
+    const bound = BoundEnv.fromEnv(env);
+    if (bound.targetsError) {
+      console.error(`Invalid TARGETS configuration: ${bound.targetsError}`);
+    }
+
+    return handleRequest(request, url, bound).catch(handleError);
   },
 };

@@ -2,110 +2,444 @@
  * Raw environment from Workers
  */
 export interface Env {
-    IGNORED_BRANCHES_REGEX: string;
-    IGNORED_BRANCHES: string;
-    IGNORED_USERS: string;
-    IGNORED_PAYLOADS: string;
-    IGNORED_CHECK_RUNS: string;
+  IGNORED_BRANCHES_REGEX?: string;
+  /** Misspelling kept working for compatibility with older configs. */
+  IGNORED_BRANCH_REGEX?: string;
+  IGNORED_BRANCHES?: string;
+  IGNORED_USERS?: string;
+  IGNORED_PAYLOADS?: string;
+  IGNORED_CHECK_RUNS?: string;
 
-    GITHUB_WEBHOOK_SECRET: string;
+  GITHUB_WEBHOOK_SECRET?: string;
+  TARGETS?: string;
 
-    DEBUG_PASTE: string;
-    AWAIT_ERRORS: string;
-    EXECUTE_MERGE_QUEUE_BRANCHES: string;
-    HIDE_DETAILS_BODY: string;
+  DEBUG_PASTE?: string;
+  AWAIT_ERRORS?: string;
+  EXECUTE_MERGE_QUEUE_BRANCHES?: string;
+  HIDE_DETAILS_BODY?: string;
+}
+
+/**
+ * Filtering options, overridable per target and per route.
+ */
+export interface RouteConfig {
+  webhook?: string;
+  secret?: string;
+  threadId?: string;
+  ignoredBranchesRegex?: string;
+  ignoredBranches?: string[];
+  ignoredUsers?: string[];
+  ignoredPayloads?: string[];
+  ignoredCheckRuns?: string[];
+  executeMergeQueueBranches?: boolean;
+  hideDetailsBody?: boolean;
+}
+
+/**
+ * A named target from `TARGETS`. Unlike a route, the webhook and secret are
+ * mandatory: a named URL is guessable, so the signature is the only thing
+ * standing between the public internet and the channel.
+ */
+export interface TargetConfig extends RouteConfig {
+  webhook: string;
+  secret: string;
+  routes?: Record<string, RouteConfig>;
+}
+
+interface Filters {
+  ignoredBranchPattern?: RegExp;
+  ignoredBranches: string[];
+  ignoredUsers: string[];
+  ignoredPayloads: string[];
+  ignoredCheckRuns: string[];
+  executeMergeQueueBranches: boolean;
+  hideDetailsBody: boolean;
+}
+
+interface BaseEnv {
+  githubWebhookSecret?: string;
+  debugPaste: boolean;
+  awaitErrors: boolean;
+  targets: ReadonlyMap<string, TargetConfig>;
+  targetsError?: string;
+}
+
+/** Target and route names. Must not be mistakable for a snowflake. */
+const NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+function bool(value: string | undefined): boolean {
+  return value === 'true' || value === '1';
+}
+
+function list(value: string | undefined): string[] {
+  return (value ?? '')
+    .split(',')
+    .map(entry => entry.trim())
+    .filter(entry => entry.length > 0);
+}
+
+/**
+ * `new RegExp("")` matches every string, which would silently drop every event,
+ * so an empty pattern is treated as unset rather than as "match everything".
+ */
+function pattern(value: string | undefined): RegExp | undefined {
+  return value ? new RegExp(value) : undefined;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) && value.every(entry => typeof entry === 'string')
+  );
+}
+
+/**
+ * Validates one target or route entry, returning the problems found rather than
+ * throwing, so a single bad entry reports alongside the rest.
+ */
+function validateRouteConfig(
+  path: string,
+  raw: any,
+  errors: string[],
+  requireWebhook: boolean,
+): RouteConfig {
+  const config: RouteConfig = {};
+
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    errors.push(`${path}: expected an object`);
+    return config;
+  }
+
+  if (raw.webhook !== undefined) {
+    if (typeof raw.webhook !== 'string') {
+      errors.push(`${path}.webhook: expected a string`);
+    } else if (!isDiscordWebhook(raw.webhook)) {
+      errors.push(
+        `${path}.webhook: expected a https://discord.com/api/webhooks/<id>/<token> URL`,
+      );
+    } else {
+      // Drop any query the operator pasted along; the thread is our business.
+      const url = new URL(raw.webhook);
+      config.webhook = `${url.origin}${url.pathname}`;
+    }
+  } else if (requireWebhook) {
+    errors.push(`${path}.webhook: required`);
+  }
+
+  if (raw.secret !== undefined) {
+    if (typeof raw.secret !== 'string' || raw.secret.length === 0) {
+      errors.push(`${path}.secret: expected a non-empty string`);
+    } else {
+      config.secret = raw.secret;
+    }
+  }
+
+  if (raw.threadId !== undefined) {
+    const threadId = String(raw.threadId);
+    if (!isSnowflake(threadId)) {
+      errors.push(`${path}.threadId: expected a Discord snowflake`);
+    } else {
+      config.threadId = threadId;
+    }
+  }
+
+  if (raw.ignoredBranchesRegex !== undefined) {
+    if (typeof raw.ignoredBranchesRegex !== 'string') {
+      errors.push(`${path}.ignoredBranchesRegex: expected a string`);
+    } else {
+      try {
+        pattern(raw.ignoredBranchesRegex);
+        config.ignoredBranchesRegex = raw.ignoredBranchesRegex;
+      } catch {
+        errors.push(`${path}.ignoredBranchesRegex: not a valid regex`);
+      }
+    }
+  }
+
+  for (const key of [
+    'ignoredBranches',
+    'ignoredUsers',
+    'ignoredPayloads',
+    'ignoredCheckRuns',
+  ] as const) {
+    if (raw[key] === undefined) {
+      continue;
+    }
+    if (!isStringArray(raw[key])) {
+      errors.push(`${path}.${key}: expected an array of strings`);
+    } else {
+      config[key] = raw[key];
+    }
+  }
+
+  for (const key of ['executeMergeQueueBranches', 'hideDetailsBody'] as const) {
+    if (raw[key] === undefined) {
+      continue;
+    }
+    if (typeof raw[key] !== 'boolean') {
+      errors.push(`${path}.${key}: expected a boolean`);
+    } else {
+      config[key] = raw[key];
+    }
+  }
+
+  return config;
+}
+
+export function isSnowflake(value: string): boolean {
+  return /^\d{17,20}$/.test(value);
+}
+
+function isDiscordWebhook(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  return (
+    url.protocol === 'https:' &&
+    (url.hostname === 'discord.com' ||
+      url.hostname === 'discordapp.com' ||
+      url.hostname.endsWith('.discord.com')) &&
+    /^\/api(\/v\d+)?\/webhooks\/\d{17,20}\/[\w-]+$/.test(url.pathname)
+  );
+}
+
+function parseTargets(raw: string | undefined): {
+  targets: Map<string, TargetConfig>;
+  error?: string;
+} {
+  const targets = new Map<string, TargetConfig>();
+  if (!raw || raw.trim().length === 0) {
+    return { targets };
+  }
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error: any) {
+    return { targets, error: `TARGETS is not valid JSON: ${error.message}` };
+  }
+
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { targets, error: 'TARGETS must be a JSON object' };
+  }
+
+  const errors: string[] = [];
+  for (const [rawName, rawTarget] of Object.entries<any>(parsed)) {
+    const name = rawName.toLowerCase();
+    if (!NAME_PATTERN.test(name) || /^\d+$/.test(name)) {
+      errors.push(
+        `TARGETS.${rawName}: name must match ${NAME_PATTERN} and must not be all digits`,
+      );
+      continue;
+    }
+    if (targets.has(name)) {
+      errors.push(`TARGETS.${rawName}: duplicate name (names are lowercased)`);
+      continue;
+    }
+
+    const config = validateRouteConfig(
+      `TARGETS.${rawName}`,
+      rawTarget,
+      errors,
+      true,
+    );
+    if (!config.secret) {
+      errors.push(`TARGETS.${rawName}.secret: required`);
+    }
+
+    const routes: Record<string, RouteConfig> = {};
+    if (rawTarget?.routes !== undefined) {
+      if (
+        typeof rawTarget.routes !== 'object' ||
+        rawTarget.routes === null ||
+        Array.isArray(rawTarget.routes)
+      ) {
+        errors.push(`TARGETS.${rawName}.routes: expected an object`);
+      } else {
+        for (const [rawRoute, rawConfig] of Object.entries<any>(
+          rawTarget.routes,
+        )) {
+          const route = rawRoute.toLowerCase();
+          if (!NAME_PATTERN.test(route) || /^\d+$/.test(route)) {
+            errors.push(
+              `TARGETS.${rawName}.routes.${rawRoute}: name must match ${NAME_PATTERN} and must not be all digits`,
+            );
+            continue;
+          }
+          routes[route] = validateRouteConfig(
+            `TARGETS.${rawName}.routes.${rawRoute}`,
+            rawConfig,
+            errors,
+            false,
+          );
+        }
+      }
+    }
+
+    targets.set(name, {
+      ...config,
+      webhook: config.webhook!,
+      secret: config.secret!,
+      routes,
+    });
+  }
+
+  if (errors.length > 0) {
+    return { targets, error: errors.join('; ') };
+  }
+  return { targets };
 }
 
 /**
  * Parsed environment
  */
 export class BoundEnv {
-    private ignoredBranchPattern?: RegExp;
-    private ignoredBranches: string[];
-    private ignoredUsers: string[];
-    private ignoredPayloads: string[];
-    private ignoredCheckRuns: string[];
-    readonly githubWebhookSecret: string;
-    readonly debugPaste: boolean;
-    readonly awaitErrors: boolean;
-    readonly executeMergeQueueBranches: boolean;
-    readonly hideDetailsBody: boolean;
+  readonly githubWebhookSecret?: string;
+  readonly debugPaste: boolean;
+  readonly awaitErrors: boolean;
+  readonly targets: ReadonlyMap<string, TargetConfig>;
+  readonly targetsError?: string;
+  readonly hideDetailsBody: boolean;
+  private readonly base: BaseEnv;
+  private readonly filters: Filters;
 
-    constructor(env: Env) {
-        if (typeof env.IGNORED_BRANCHES_REGEX !== 'undefined') {
-            this.ignoredBranchPattern = new RegExp(env.IGNORED_BRANCHES_REGEX);
-        }
-        this.ignoredBranches = env.IGNORED_BRANCHES?.split(",") || [];
-        this.ignoredUsers = env.IGNORED_USERS?.split(",") || [];
-        this.ignoredPayloads = env.IGNORED_PAYLOADS?.split(",") || [];
-        this.ignoredCheckRuns = env.IGNORED_CHECK_RUNS?.split(",") || [];
-        this.githubWebhookSecret = env.GITHUB_WEBHOOK_SECRET;
-        this.debugPaste = env.DEBUG_PASTE == "true" || env.DEBUG_PASTE == "1";
-        this.awaitErrors = env.AWAIT_ERRORS == "true" || env.AWAIT_ERRORS == "1";
-        this.executeMergeQueueBranches = env.EXECUTE_MERGE_QUEUE_BRANCHES == "true" || env.EXECUTE_MERGE_QUEUE_BRANCHES == "1";
-        this.hideDetailsBody = env.HIDE_DETAILS_BODY == "true" || env.HIDE_DETAILS_BODY == "1";
+  private constructor(base: BaseEnv, filters: Filters) {
+    this.base = base;
+    this.filters = filters;
+    this.githubWebhookSecret = base.githubWebhookSecret;
+    this.debugPaste = base.debugPaste;
+    this.awaitErrors = base.awaitErrors;
+    this.targets = base.targets;
+    this.targetsError = base.targetsError;
+    this.hideDetailsBody = filters.hideDetailsBody;
+  }
+
+  static fromEnv(env: Env): BoundEnv {
+    const { targets, error } = parseTargets(env.TARGETS);
+    return new BoundEnv(
+      {
+        githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET || undefined,
+        debugPaste: bool(env.DEBUG_PASTE),
+        awaitErrors: bool(env.AWAIT_ERRORS),
+        targets,
+        targetsError: error,
+      },
+      {
+        ignoredBranchPattern: pattern(
+          env.IGNORED_BRANCHES_REGEX || env.IGNORED_BRANCH_REGEX,
+        ),
+        ignoredBranches: list(env.IGNORED_BRANCHES),
+        ignoredUsers: list(env.IGNORED_USERS),
+        ignoredPayloads: list(env.IGNORED_PAYLOADS),
+        ignoredCheckRuns: list(env.IGNORED_CHECK_RUNS),
+        executeMergeQueueBranches: bool(env.EXECUTE_MERGE_QUEUE_BRANCHES),
+        hideDetailsBody: bool(env.HIDE_DETAILS_BODY),
+      },
+    );
+  }
+
+  /**
+   * Layers target and route overrides onto the process-wide defaults. Anything
+   * a layer leaves unset is inherited.
+   */
+  derive(...configs: (RouteConfig | undefined)[]): BoundEnv {
+    let filters = this.filters;
+    for (const config of configs) {
+      if (!config) {
+        continue;
+      }
+      filters = {
+        ignoredBranchPattern:
+          config.ignoredBranchesRegex !== undefined ?
+            pattern(config.ignoredBranchesRegex)
+          : filters.ignoredBranchPattern,
+        ignoredBranches: config.ignoredBranches ?? filters.ignoredBranches,
+        ignoredUsers: config.ignoredUsers ?? filters.ignoredUsers,
+        ignoredPayloads: config.ignoredPayloads ?? filters.ignoredPayloads,
+        ignoredCheckRuns: config.ignoredCheckRuns ?? filters.ignoredCheckRuns,
+        executeMergeQueueBranches:
+          config.executeMergeQueueBranches ?? filters.executeMergeQueueBranches,
+        hideDetailsBody: config.hideDetailsBody ?? filters.hideDetailsBody,
+      };
+    }
+    return new BoundEnv(this.base, filters);
+  }
+
+  getTarget(name: string): TargetConfig | undefined {
+    return this.targets.get(name.toLowerCase());
+  }
+
+  /**
+   * @param {String} branch
+   * @return {boolean}
+   */
+  isIgnoredBranch(branch: string): boolean {
+    if (
+      !this.filters.executeMergeQueueBranches &&
+      branch.startsWith('gh-readonly-queue/')
+    ) {
+      return true;
     }
 
-    /**
-     * @param {String} branch
-     * @return {boolean}
-     */
-    isIgnoredBranch(branch: string): boolean {
-        if (!this.executeMergeQueueBranches && branch.startsWith('gh-readonly-queue/')) {
-            return true;
-        }
+    return (
+      (this.filters.ignoredBranchPattern != null &&
+        branch.match(this.filters.ignoredBranchPattern) != null) ||
+      this.filters.ignoredBranches.includes(branch)
+    );
+  }
 
-        return (this.ignoredBranchPattern && branch.match(this.ignoredBranchPattern) != null) || this.ignoredBranches.includes(branch);
-    }
+  /**
+   * @param {String} user
+   * @return {boolean}
+   */
+  isIgnoredUser(user: string): boolean {
+    return this.filters.ignoredUsers.includes(user);
+  }
 
-    /**
-     * @param {String} user
-     * @return {boolean}
-     */
-    isIgnoredUser(user: string): boolean {
-        return this.ignoredUsers.includes(user);
-    }
+  /**
+   * @param {String} payload
+   * @return {boolean}
+   */
+  isIgnoredPayload(payload: string): boolean {
+    return this.filters.ignoredPayloads.includes(payload);
+  }
 
-    /**
-     * @param {String} payload
-     * @return {boolean}
-     */
-    isIgnoredPayload(payload: string): boolean {
-        return this.ignoredPayloads.includes(payload);
-    }
+  /**
+   * @param {String} name
+   * @return {boolean}
+   */
+  isIgnoredCheckRun(name: string): boolean {
+    return this.filters.ignoredCheckRuns.includes(name);
+  }
 
-    /**
-     * @param {String} name
-     * @return {boolean}
-     */
-    isIgnoredCheckRun(name: string): boolean {
-        return this.ignoredCheckRuns.includes(name);
-    }
+  async buildDebugPaste(embed: any): Promise<string> {
+    embed = JSON.stringify({
+      files: [
+        {
+          content: {
+            format: 'text',
+            value: embed,
+          },
+        },
+      ],
+    });
 
-    async buildDebugPaste(embed: any): Promise<string> {
-        embed = JSON.stringify({
-            "files": [
-                {
-                    "content": {
-                        "format": "text",
-                        "value": embed
-                    }
-                }
-            ]
-        });
+    embed = await (
+      await fetch('https://api.pastes.dev/post', {
+        headers: {
+          'user-agent': 'disgit',
+          'content-type': 'application/json',
+        },
+        method: 'POST',
+        body: embed,
+      })
+    ).text();
 
-        embed = await (await fetch("https://api.pastes.dev/post", {
-            headers: {
-                "user-agent": "disgit",
-                "content-type": "application/json",
-            },
-            method: "POST",
-            body: embed
-        })).text();
-
-        embed = JSON.stringify({
-            "content": embed
-        });
-        return embed;
-    }
+    embed = JSON.stringify({
+      content: embed,
+    });
+    return embed;
+  }
 }

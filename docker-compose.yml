@@ -3,10 +3,18 @@ services:
         build: .
         image: worker
         environment:
-            - IGNORED_BRANCH_REGEX=${IGNORED_BRANCH_REGEX}
+            # JSON routing table for named routes (/<target>); see the README.
+            - TARGETS=${TARGETS}
+            # Only used by the legacy /<id>/<token> routes.
+            - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET}
+            # Defaults, inherited by every target that does not override them.
+            - IGNORED_BRANCHES_REGEX=${IGNORED_BRANCHES_REGEX}
             - IGNORED_BRANCHES=${IGNORED_BRANCHES}
             - IGNORED_USERS=${IGNORED_USERS}
             - IGNORED_PAYLOADS=${IGNORED_PAYLOADS}
+            - IGNORED_CHECK_RUNS=${IGNORED_CHECK_RUNS}
+            - EXECUTE_MERGE_QUEUE_BRANCHES=${EXECUTE_MERGE_QUEUE_BRANCHES}
+            - HIDE_DETAILS_BODY=${HIDE_DETAILS_BODY}
             - DEBUG_PASTE=${DEBUG_PASTE}
         volumes:
             - ./.storage/cache:/worker/cache
