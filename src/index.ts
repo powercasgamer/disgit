@@ -327,6 +327,20 @@ function buildEmbedBody(
   });
 }
 
+/**
+ * An embed field linking a GitHub commit, compare or pull request URL into the
+ * PaperMC diff viewer (https://github.com/PaperMC/diff-viewer), or nothing when
+ * the option is off. A field rather than description text because the
+ * description is truncated and would cut the link off.
+ */
+function diffViewerFields(env: BoundEnv, githubUrl: string | undefined) {
+  if (!env.diffViewer || !githubUrl) {
+    return undefined;
+  }
+  const link = `https://diffs.dev/?github_url=${encodeURIComponent(githubUrl)}`;
+  return [{ name: 'Diff viewer', value: `[Open in diffs.dev](${link})` }];
+}
+
 function buildPing(json: PingWebhookPayload, env: BoundEnv): string | null {
   const { zen, hook, repository, sender, organization } = json;
   if (!sender) {
@@ -390,6 +404,9 @@ function buildPush(json: PushWebhookPayload, env: BoundEnv): string | null {
       compare.replace('...', '..'),
       sender,
       16722234,
+      undefined,
+      undefined,
+      diffViewerFields(env, compare),
     );
   }
 
@@ -421,6 +438,8 @@ function buildPush(json: PushWebhookPayload, env: BoundEnv): string | null {
     sender,
     6120164,
     description,
+    undefined,
+    diffViewerFields(env, amount === 1 ? lastCommitUrl : compare),
   );
 }
 
@@ -610,6 +629,8 @@ function buildPull(
     sender,
     color,
     pull_request.body,
+    undefined,
+    diffViewerFields(env, pull_request['html_url']),
   );
 }
 

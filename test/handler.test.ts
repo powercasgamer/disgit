@@ -276,3 +276,110 @@ describe('failures', () => {
     expect(text).toBe('Internal Server Error');
   });
 });
+
+describe('diff viewer link', () => {
+  const sender = {
+    login: 'powercas_gamer',
+    html_url: 'https://github.com/powercasgamer',
+    avatar_url: 'https://avatars.githubusercontent.com/u/1',
+  };
+  const push = JSON.stringify({
+    ref: 'refs/heads/main',
+    forced: false,
+    after: 'b'.repeat(40),
+    compare: 'https://github.com/o/r/compare/aaaa...bbbb',
+    repository: { name: 'r', full_name: 'o/r' },
+    sender,
+    commits: [
+      {
+        id: 'a'.repeat(40),
+        url: 'https://github.com/o/r/commit/' + 'a'.repeat(40),
+        message: 'first',
+        author: { username: 'x' },
+      },
+      {
+        id: 'b'.repeat(40),
+        url: 'https://github.com/o/r/commit/' + 'b'.repeat(40),
+        message: 'second',
+        author: { username: 'x' },
+      },
+    ],
+  });
+  const pull = JSON.stringify({
+    action: 'opened',
+    pull_request: {
+      number: 7,
+      title: 'Add thing',
+      html_url: 'https://github.com/o/r/pull/7',
+      draft: false,
+      body: 'body',
+    },
+    repository: { full_name: 'o/r' },
+    sender,
+  });
+
+  function fields(): any[] {
+    return JSON.parse(sent[0].body).embeds[0].fields;
+  }
+
+  test('is off by default', async () => {
+    await post('/mizule', {
+      secret: 'mizule-secret',
+      event: 'push',
+      body: push,
+    });
+    expect(fields()).toEqual([]);
+  });
+
+  test('links a push compare into the viewer', async () => {
+    const response = await post('/mizule', {
+      secret: 'mizule-secret',
+      event: 'push',
+      body: push,
+      env: withTargets(undefined, { DIFF_VIEWER: 'true' }),
+    });
+    expect(response.status).toBe(200);
+    expect(fields()[0].value).toContain(
+      'https://diffs.dev/?github_url=' +
+        encodeURIComponent('https://github.com/o/r/compare/aaaa...bbbb'),
+    );
+  });
+
+  test('links a pull request into the viewer', async () => {
+    await post('/mizule', {
+      secret: 'mizule-secret',
+      event: 'pull_request',
+      body: pull,
+      env: withTargets(undefined, { DIFF_VIEWER: 'true' }),
+    });
+    expect(fields()[0].value).toContain(
+      encodeURIComponent('https://github.com/o/r/pull/7'),
+    );
+  });
+
+  test('can be enabled for one route only', async () => {
+    const env = withTargets({
+      mizule: {
+        webhook: WEBHOOK_A,
+        secret: 'mizule-secret',
+        routes: { code: { diffViewer: true } },
+      },
+    });
+    await post('/mizule', {
+      secret: 'mizule-secret',
+      event: 'push',
+      body: push,
+      env,
+    });
+    expect(fields()).toEqual([]);
+
+    sent = [];
+    await post('/mizule/code', {
+      secret: 'mizule-secret',
+      event: 'push',
+      body: push,
+      env,
+    });
+    expect(fields()[0].name).toBe('Diff viewer');
+  });
+});

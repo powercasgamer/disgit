@@ -23,6 +23,7 @@ export interface Env {
   AWAIT_ERRORS?: string;
   EXECUTE_MERGE_QUEUE_BRANCHES?: string;
   HIDE_DETAILS_BODY?: string;
+  DIFF_VIEWER?: string;
 }
 
 /**
@@ -39,6 +40,8 @@ export interface RouteConfig {
   ignoredCheckRuns?: string[];
   executeMergeQueueBranches?: boolean;
   hideDetailsBody?: boolean;
+  /** Add an "Open in diffs.dev" link to push and pull request embeds. */
+  diffViewer?: boolean;
 }
 
 /**
@@ -60,6 +63,7 @@ interface Filters {
   ignoredCheckRuns: string[];
   executeMergeQueueBranches: boolean;
   hideDetailsBody: boolean;
+  diffViewer: boolean;
 }
 
 interface BaseEnv {
@@ -85,6 +89,7 @@ const ROUTE_KEYS: ReadonlySet<string> = new Set([
   'ignoredCheckRuns',
   'executeMergeQueueBranches',
   'hideDetailsBody',
+  'diffViewer',
 ]);
 const TARGET_KEYS: ReadonlySet<string> = new Set([...ROUTE_KEYS, 'routes']);
 const CONFIG_KEYS: ReadonlySet<string> = new Set([
@@ -208,7 +213,11 @@ function validateRouteConfig(
     }
   }
 
-  for (const key of ['executeMergeQueueBranches', 'hideDetailsBody'] as const) {
+  for (const key of [
+    'executeMergeQueueBranches',
+    'hideDetailsBody',
+    'diffViewer',
+  ] as const) {
     if (raw[key] === undefined) {
       continue;
     }
@@ -460,6 +469,7 @@ export class BoundEnv {
   /** Every config problem found, one entry each. `targetsError` is these joined. */
   readonly targetsProblems: string[];
   readonly hideDetailsBody: boolean;
+  readonly diffViewer: boolean;
   private readonly base: BaseEnv;
   private readonly filters: Filters;
 
@@ -473,6 +483,7 @@ export class BoundEnv {
     this.targetsError = base.targetsError;
     this.targetsProblems = base.targetsProblems;
     this.hideDetailsBody = filters.hideDetailsBody;
+    this.diffViewer = filters.diffViewer;
   }
 
   /**
@@ -517,6 +528,7 @@ export class BoundEnv {
         ignoredCheckRuns: list(env.IGNORED_CHECK_RUNS),
         executeMergeQueueBranches: bool(env.EXECUTE_MERGE_QUEUE_BRANCHES),
         hideDetailsBody: bool(env.HIDE_DETAILS_BODY),
+        diffViewer: bool(env.DIFF_VIEWER),
       },
     );
 
@@ -545,6 +557,7 @@ export class BoundEnv {
         executeMergeQueueBranches:
           config.executeMergeQueueBranches ?? filters.executeMergeQueueBranches,
         hideDetailsBody: config.hideDetailsBody ?? filters.hideDetailsBody,
+        diffViewer: config.diffViewer ?? filters.diffViewer,
       };
     }
     return new BoundEnv(this.base, filters);

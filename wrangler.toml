@@ -12,6 +12,7 @@ IGNORED_PAYLOADS=""
 IGNORED_CHECK_RUNS=""
 DEBUG_PASTE=false
 EXECUTE_MERGE_QUEUE_BRANCHES=false
+DIFF_VIEWER=false
 
 # Uses secrets:
 # - CONFIG                 (whole config document as JSON; see README)

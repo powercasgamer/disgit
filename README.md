@@ -135,6 +135,7 @@ disgit has the following optional environment variables that you can use to cust
 - `DEBUG_PASTE` - Set to `true` to enable debug embeds.
 - `EXECUTE_MERGE_QUEUE_BRANCHES` - Set to `true` to unignore merge queue related branches. (per-target key: `executeMergeQueueBranches`)
 - `HIDE_DETAILS_BODY` - Set to `true` to omit the body of details tags from messages. This will cause just summary to be shown in the message. (per-target key: `hideDetailsBody`)
+- `DIFF_VIEWER` - Set to `true` to add an "Open in diffs.dev" field to push and pull request embeds, linking the commit, compare or pull request into the [PaperMC diff viewer](https://github.com/PaperMC/diff-viewer). Off by default. (per-target key: `diffViewer`)
 
 ## Supported Events
 
