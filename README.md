@@ -18,8 +18,9 @@ There are two ways to point GitHub at a disgit instance.
 
 ### Named targets (recommended)
 
-Set the `TARGETS` environment variable to a JSON routing table and one instance can serve
-any number of orgs and channels:
+Set a JSON routing table — as the `TARGETS` environment variable, or as the `targets` key
+of a [config file](#configuration-file) — and one instance can serve any number of orgs and
+channels:
 
 ```jsonc
 {
@@ -69,10 +70,61 @@ different channel, give the route its own `webhook`.
 `TARGETS` entry. If `GITHUB_WEBHOOK_SECRET` is set, these requests are now signature-checked
 too — previously the check was disabled, so set it only once GitHub is configured to send it.
 
+## Configuration file
+
+Everything below can be written as a single JSON document instead of a pile of environment
+variables. Copy `disgit.config.example.json` to `disgit.config.json` and fill it in:
+
+```jsonc
+{
+  "githubWebhookSecret": "only needed for the legacy /<id>/<token> paths",
+  "defaults": {
+    // process-wide filter defaults, inherited by every target and route
+    "ignoredUsers": ["dependabot[bot]"],
+  },
+  "targets": {
+    /* exactly the table documented above */
+  },
+}
+```
+
+`disgit.config.json` is gitignored, because it contains your webhook tokens and secrets.
+Validate it before deploying — a bad config otherwise only shows up as a 500 on the first
+webhook:
+
+```sh
+bun run config:check          # or: bun run config:check some/other.json
+```
+
+Workers have no filesystem, so the file is loaded into the `CONFIG` binding at deploy time
+rather than read at request time:
+
+```sh
+# Cloudflare
+wrangler secret put CONFIG < disgit.config.json
+
+# Docker
+CONFIG="$(cat disgit.config.json)" docker compose up -d
+```
+
+`CONFIG` holds your webhook tokens, so it is visible in `docker inspect` and, on Cloudflare,
+is subject to the per-secret size limit (about 5 KB; `config:check` warns when you near it).
+Unknown keys anywhere in the file are errors, so a typo is caught instead of ignored.
+
+`defaults` deliberately rejects `webhook`, `secret` and `threadId` — those belong to a
+single target, and a global `secret` would let any onboarded org post into any other org's
+channel.
+
+Config and environment variables can be mixed: anything `CONFIG` sets wins, anything it
+omits falls back to the variable. The one exception is the routing table, which is taken
+whole from one place or the other — if `CONFIG` has a `targets` key then `TARGETS` is
+ignored entirely, so the two can never half-merge into a table nobody wrote.
+
 ## Environment Variables
 
 disgit has the following optional environment variables that you can use to customize your instance;
 
+- `CONFIG` - A whole config document as JSON, as described above. Overrides the variables below.
 - `TARGETS` - The JSON routing table described above. Treat it as a secret; it contains webhook tokens.
 - `GITHUB_WEBHOOK_SECRET` - Webhook secret for the legacy `/<id>/<token>` paths. Named targets use their own `secret`.
 - `IGNORED_BRANCHES_REGEX` - A regex pattern for branches that should be ignored (per-target key: `ignoredBranchesRegex`)

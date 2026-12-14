@@ -54,3 +54,8 @@ export async function sign(body: string, secret: string): Promise<string> {
     .join('');
   return `sha256=${hex}`;
 }
+
+/** Builds an env carrying a whole config document in CONFIG. */
+export function withConfig(config: unknown, overrides: Partial<Env> = {}): Env {
+  return env({ CONFIG: JSON.stringify(config), ...overrides });
+}

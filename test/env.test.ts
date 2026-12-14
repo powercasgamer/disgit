@@ -1,6 +1,13 @@
 import { describe, expect, test } from 'bun:test';
 import { BoundEnv } from '../src/env';
-import { env, WEBHOOK_A, withTargets } from './helpers';
+import {
+  env,
+  TARGETS,
+  WEBHOOK_A,
+  WEBHOOK_S,
+  withConfig,
+  withTargets,
+} from './helpers';
 
 describe('TARGETS parsing', () => {
   test('accepts a valid table', () => {
@@ -162,5 +169,189 @@ describe('filters', () => {
     expect(bound.derive(undefined, undefined).isIgnoredUser('global')).toBe(
       true,
     );
+  });
+});
+
+describe('CONFIG document', () => {
+  test('supplies the routing table', () => {
+    const bound = BoundEnv.fromEnv(withConfig({ targets: TARGETS }));
+
+    expect(bound.targetsError).toBeUndefined();
+    expect(bound.getTarget('mizule')?.webhook).toBe(WEBHOOK_A);
+    expect(bound.getTarget('sunny')?.secret).toBe('sunny-secret');
+  });
+
+  test('defaults feed the process-wide filters', () => {
+    const bound = BoundEnv.fromEnv(
+      withConfig({
+        defaults: { ignoredUsers: ['bot'], ignoredBranchesRegex: '^wip/' },
+      }),
+    );
+
+    expect(bound.isIgnoredUser('bot')).toBe(true);
+    expect(bound.isIgnoredBranch('wip/thing')).toBe(true);
+    expect(bound.isIgnoredBranch('main')).toBe(false);
+  });
+
+  test('defaults override the matching env var', () => {
+    const bound = BoundEnv.fromEnv(
+      withConfig(
+        { defaults: { ignoredUsers: ['fromConfig'] } },
+        {
+          IGNORED_USERS: 'fromEnvVar',
+        },
+      ),
+    );
+
+    expect(bound.isIgnoredUser('fromConfig')).toBe(true);
+    expect(bound.isIgnoredUser('fromEnvVar')).toBe(false);
+  });
+
+  test('env vars still apply where the config is silent', () => {
+    const bound = BoundEnv.fromEnv(
+      withConfig(
+        { defaults: { ignoredUsers: ['bot'] } },
+        {
+          IGNORED_BRANCHES: 'legacy',
+          HIDE_DETAILS_BODY: 'true',
+        },
+      ),
+    );
+
+    expect(bound.isIgnoredBranch('legacy')).toBe(true);
+    expect(bound.hideDetailsBody).toBe(true);
+  });
+
+  test('githubWebhookSecret overrides the env var', () => {
+    const bound = BoundEnv.fromEnv(
+      withConfig(
+        { githubWebhookSecret: 'fromConfig' },
+        {
+          GITHUB_WEBHOOK_SECRET: 'fromEnvVar',
+        },
+      ),
+    );
+
+    expect(bound.githubWebhookSecret).toBe('fromConfig');
+  });
+
+  test('TARGETS is ignored once CONFIG supplies targets', () => {
+    const bound = BoundEnv.fromEnv(
+      withConfig(
+        { targets: { only: { webhook: WEBHOOK_S, secret: 's' } } },
+        {
+          TARGETS: JSON.stringify(TARGETS),
+        },
+      ),
+    );
+
+    expect(bound.getTarget('only')).toBeDefined();
+    expect(bound.getTarget('mizule')).toBeUndefined();
+  });
+
+  test('TARGETS still applies when CONFIG omits targets', () => {
+    const bound = BoundEnv.fromEnv(
+      withConfig(
+        { defaults: { ignoredUsers: ['bot'] } },
+        {
+          TARGETS: JSON.stringify(TARGETS),
+        },
+      ),
+    );
+
+    expect(bound.getTarget('mizule')?.webhook).toBe(WEBHOOK_A);
+  });
+
+  test('a broken TARGETS still reports when CONFIG omits targets', () => {
+    const bound = BoundEnv.fromEnv(
+      withConfig({ debugPaste: true }, { TARGETS: '{' }),
+    );
+
+    expect(bound.targetsError).toContain('TARGETS is not valid JSON');
+  });
+
+  test('malformed JSON reports against CONFIG', () => {
+    const bound = BoundEnv.fromEnv(env({ CONFIG: '{' }));
+    expect(bound.targetsError).toContain('CONFIG is not valid JSON');
+  });
+
+  test('a non-object CONFIG is rejected', () => {
+    const bound = BoundEnv.fromEnv(env({ CONFIG: '[]' }));
+    expect(bound.targetsError).toBe('CONFIG must be a JSON object');
+  });
+
+  test('target errors are labelled by their config path', () => {
+    const bound = BoundEnv.fromEnv(
+      withConfig({ targets: { broken: { webhook: WEBHOOK_A } } }),
+    );
+
+    expect(bound.targetsError).toContain('CONFIG.targets.broken.secret');
+  });
+
+  test('a secret in defaults is refused', () => {
+    const bound = BoundEnv.fromEnv(
+      withConfig({ defaults: { secret: 'global' } }),
+    );
+
+    expect(bound.targetsError).toContain('CONFIG.defaults.secret: not allowed');
+  });
+
+  test('a webhook in defaults is refused', () => {
+    const bound = BoundEnv.fromEnv(
+      withConfig({ defaults: { webhook: WEBHOOK_A } }),
+    );
+
+    expect(bound.targetsError).toContain(
+      'CONFIG.defaults.webhook: not allowed',
+    );
+  });
+
+  test('a wrongly typed scalar is reported', () => {
+    const bound = BoundEnv.fromEnv(withConfig({ debugPaste: 'yes' }));
+    expect(bound.targetsError).toContain(
+      'CONFIG.debugPaste: expected a boolean',
+    );
+  });
+
+  test('an empty CONFIG falls back to env vars entirely', () => {
+    const bound = BoundEnv.fromEnv(
+      env({ CONFIG: '  ', TARGETS: JSON.stringify(TARGETS) }),
+    );
+
+    expect(bound.targetsError).toBeUndefined();
+    expect(bound.getTarget('mizule')).toBeDefined();
+  });
+
+  test('an unknown top-level key is rejected', () => {
+    const bound = BoundEnv.fromEnv(withConfig({ target: TARGETS }));
+    expect(bound.targetsProblems).toContain('CONFIG.target: unknown key');
+  });
+
+  test('an unknown key in a target or route is rejected', () => {
+    const bound = BoundEnv.fromEnv(
+      withConfig({
+        targets: {
+          a: {
+            webhook: WEBHOOK_A,
+            secret: 's',
+            ignoredUser: ['x'],
+            routes: { r: { routes: {} } },
+          },
+        },
+      }),
+    );
+    expect(bound.targetsProblems).toContain(
+      'CONFIG.targets.a.ignoredUser: unknown key',
+    );
+    expect(bound.targetsProblems).toContain(
+      'CONFIG.targets.a.routes.r.routes: unknown key',
+    );
+  });
+
+  test('problems are listed individually', () => {
+    const bound = BoundEnv.fromEnv(
+      withConfig({ debugPaste: 'a', awaitErrors: 'b' }),
+    );
+    expect(bound.targetsProblems).toHaveLength(2);
   });
 });

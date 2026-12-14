@@ -32,6 +32,7 @@
     "docker": "wrangler dev index.ts --local=true",
     "deploy": "wrangler deploy",
     "test": "bun test",
+    "config:check": "bun run scripts/config-check.ts",
     "check": "tsc"
   }
 }

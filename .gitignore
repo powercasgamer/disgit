@@ -6,3 +6,5 @@ node_modules/
 
 test/headers.http
 test/body.json
+
+disgit.config.json

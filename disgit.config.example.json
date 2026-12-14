@@ -1,0 +1,28 @@
+{
+  "githubWebhookSecret": "only-needed-for-legacy-id-token-paths",
+
+  "defaults": {
+    "ignoredBranchesRegex": "^dependabot/",
+    "ignoredUsers": ["dependabot[bot]"]
+  },
+
+  "targets": {
+    "mizule": {
+      "webhook": "https://discord.com/api/webhooks/111111111111111111/tokenA",
+      "secret": "a-long-random-string-you-also-paste-into-github",
+      "routes": {
+        "releases": { "threadId": "222222222222222222" },
+        "ci": {
+          "webhook": "https://discord.com/api/webhooks/333333333333333333/tokenC",
+          "ignoredCheckRuns": ["Codecov"]
+        }
+      }
+    },
+
+    "sunny": {
+      "webhook": "https://discord.com/api/webhooks/444444444444444444/tokenD",
+      "secret": "a-different-random-string",
+      "ignoredBranches": ["wip"]
+    }
+  }
+}

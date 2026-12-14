@@ -12,6 +12,12 @@ export interface Env {
 
   GITHUB_WEBHOOK_SECRET?: string;
   TARGETS?: string;
+  /**
+   * A whole config document as JSON, equivalent to every other var here.
+   * Workers have no filesystem, so a config *file* reaches the worker by
+   * being loaded into this binding at deploy time. See the README.
+   */
+  CONFIG?: string;
 
   DEBUG_PASTE?: string;
   AWAIT_ERRORS?: string;
@@ -62,10 +68,32 @@ interface BaseEnv {
   awaitErrors: boolean;
   targets: ReadonlyMap<string, TargetConfig>;
   targetsError?: string;
+  targetsProblems: string[];
 }
 
 /** Target and route names. Must not be mistakable for a snowflake. */
 const NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+const ROUTE_KEYS: ReadonlySet<string> = new Set([
+  'webhook',
+  'secret',
+  'threadId',
+  'ignoredBranchesRegex',
+  'ignoredBranches',
+  'ignoredUsers',
+  'ignoredPayloads',
+  'ignoredCheckRuns',
+  'executeMergeQueueBranches',
+  'hideDetailsBody',
+]);
+const TARGET_KEYS: ReadonlySet<string> = new Set([...ROUTE_KEYS, 'routes']);
+const CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'githubWebhookSecret',
+  'debugPaste',
+  'awaitErrors',
+  'defaults',
+  'targets',
+]);
 
 function bool(value: string | undefined): boolean {
   return value === 'true' || value === '1';
@@ -107,6 +135,15 @@ function validateRouteConfig(
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     errors.push(`${path}: expected an object`);
     return config;
+  }
+
+  // A misspelt key would otherwise be dropped silently and the filter it was
+  // meant to set would never apply.
+  const allowed = requireWebhook ? TARGET_KEYS : ROUTE_KEYS;
+  for (const key of Object.keys(raw)) {
+    if (!allowed.has(key)) {
+      errors.push(`${path}.${key}: unknown key`);
+    }
   }
 
   if (raw.webhook !== undefined) {
@@ -205,24 +242,40 @@ function isDiscordWebhook(value: string): boolean {
   );
 }
 
-function parseTargets(raw: string | undefined): {
+function parseTargets(
+  raw: string | undefined,
+  label = 'TARGETS',
+): {
   targets: Map<string, TargetConfig>;
-  error?: string;
+  problems: string[];
 } {
-  const targets = new Map<string, TargetConfig>();
   if (!raw || raw.trim().length === 0) {
-    return { targets };
+    return { targets: new Map(), problems: [] };
   }
 
   let parsed: any;
   try {
     parsed = JSON.parse(raw);
   } catch (error: any) {
-    return { targets, error: `TARGETS is not valid JSON: ${error.message}` };
+    return {
+      targets: new Map(),
+      problems: [`${label} is not valid JSON: ${error.message}`],
+    };
   }
 
+  return parseTargetsObject(parsed, label);
+}
+
+function parseTargetsObject(
+  parsed: any,
+  label: string,
+): {
+  targets: Map<string, TargetConfig>;
+  problems: string[];
+} {
+  const targets = new Map<string, TargetConfig>();
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    return { targets, error: 'TARGETS must be a JSON object' };
+    return { targets, problems: [`${label} must be a JSON object`] };
   }
 
   const errors: string[] = [];
@@ -230,23 +283,23 @@ function parseTargets(raw: string | undefined): {
     const name = rawName.toLowerCase();
     if (!NAME_PATTERN.test(name) || /^\d+$/.test(name)) {
       errors.push(
-        `TARGETS.${rawName}: name must match ${NAME_PATTERN} and must not be all digits`,
+        `${label}.${rawName}: name must match ${NAME_PATTERN} and must not be all digits`,
       );
       continue;
     }
     if (targets.has(name)) {
-      errors.push(`TARGETS.${rawName}: duplicate name (names are lowercased)`);
+      errors.push(`${label}.${rawName}: duplicate name (names are lowercased)`);
       continue;
     }
 
     const config = validateRouteConfig(
-      `TARGETS.${rawName}`,
+      `${label}.${rawName}`,
       rawTarget,
       errors,
       true,
     );
     if (!config.secret) {
-      errors.push(`TARGETS.${rawName}.secret: required`);
+      errors.push(`${label}.${rawName}.secret: required`);
     }
 
     const routes: Record<string, RouteConfig> = {};
@@ -256,7 +309,7 @@ function parseTargets(raw: string | undefined): {
         rawTarget.routes === null ||
         Array.isArray(rawTarget.routes)
       ) {
-        errors.push(`TARGETS.${rawName}.routes: expected an object`);
+        errors.push(`${label}.${rawName}.routes: expected an object`);
       } else {
         for (const [rawRoute, rawConfig] of Object.entries<any>(
           rawTarget.routes,
@@ -264,12 +317,12 @@ function parseTargets(raw: string | undefined): {
           const route = rawRoute.toLowerCase();
           if (!NAME_PATTERN.test(route) || /^\d+$/.test(route)) {
             errors.push(
-              `TARGETS.${rawName}.routes.${rawRoute}: name must match ${NAME_PATTERN} and must not be all digits`,
+              `${label}.${rawName}.routes.${rawRoute}: name must match ${NAME_PATTERN} and must not be all digits`,
             );
             continue;
           }
           routes[route] = validateRouteConfig(
-            `TARGETS.${rawName}.routes.${rawRoute}`,
+            `${label}.${rawName}.routes.${rawRoute}`,
             rawConfig,
             errors,
             false,
@@ -286,10 +339,113 @@ function parseTargets(raw: string | undefined): {
     });
   }
 
-  if (errors.length > 0) {
-    return { targets, error: errors.join('; ') };
+  return { targets, problems: errors };
+}
+
+/**
+ * The shape of a config file, as an alternative to setting a dozen env vars.
+ * Every field is optional and overrides the matching env var when present.
+ */
+export interface FileConfig {
+  githubWebhookSecret?: string;
+  debugPaste?: boolean;
+  awaitErrors?: boolean;
+  /** Process-wide filter defaults, inherited by every target and route. */
+  defaults?: RouteConfig;
+  targets?: Record<string, TargetConfig>;
+}
+
+interface ParsedConfig {
+  githubWebhookSecret?: string;
+  debugPaste?: boolean;
+  awaitErrors?: boolean;
+  defaults?: RouteConfig;
+  targets?: Map<string, TargetConfig>;
+}
+
+/**
+ * Parses the `CONFIG` document. Like {@link parseTargets} this collects every
+ * problem instead of throwing on the first, so one typo does not hide the rest.
+ */
+function parseConfig(raw: string | undefined): {
+  config: ParsedConfig;
+  problems: string[];
+} {
+  if (!raw || raw.trim().length === 0) {
+    return { config: {}, problems: [] };
   }
-  return { targets };
+
+  let parsed: any;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error: any) {
+    return {
+      config: {},
+      problems: [`CONFIG is not valid JSON: ${error.message}`],
+    };
+  }
+
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { config: {}, problems: ['CONFIG must be a JSON object'] };
+  }
+
+  const config: ParsedConfig = {};
+  const errors: string[] = [];
+
+  for (const key of Object.keys(parsed)) {
+    if (!CONFIG_KEYS.has(key)) {
+      errors.push(`CONFIG.${key}: unknown key`);
+    }
+  }
+
+  if (parsed.githubWebhookSecret !== undefined) {
+    if (
+      typeof parsed.githubWebhookSecret !== 'string' ||
+      parsed.githubWebhookSecret.length === 0
+    ) {
+      errors.push('CONFIG.githubWebhookSecret: expected a non-empty string');
+    } else {
+      config.githubWebhookSecret = parsed.githubWebhookSecret;
+    }
+  }
+
+  for (const key of ['debugPaste', 'awaitErrors'] as const) {
+    if (parsed[key] === undefined) {
+      continue;
+    }
+    if (typeof parsed[key] !== 'boolean') {
+      errors.push(`CONFIG.${key}: expected a boolean`);
+    } else {
+      config[key] = parsed[key];
+    }
+  }
+
+  if (parsed.defaults !== undefined) {
+    // A webhook or secret here would apply to every target at once, which is
+    // exactly the cross-org leak per-target secrets exist to prevent.
+    for (const key of ['webhook', 'secret', 'threadId'] as const) {
+      if (parsed.defaults?.[key] !== undefined) {
+        errors.push(`CONFIG.defaults.${key}: not allowed, set it per target`);
+      }
+    }
+    config.defaults = validateRouteConfig(
+      'CONFIG.defaults',
+      parsed.defaults,
+      errors,
+      false,
+    );
+  }
+
+  if (parsed.targets !== undefined) {
+    const { targets, problems } = parseTargetsObject(
+      parsed.targets,
+      'CONFIG.targets',
+    );
+    config.targets = targets;
+    errors.push(...problems);
+  }
+
+  return { config, problems: errors };
 }
 
 /**
@@ -301,6 +457,8 @@ export class BoundEnv {
   readonly awaitErrors: boolean;
   readonly targets: ReadonlyMap<string, TargetConfig>;
   readonly targetsError?: string;
+  /** Every config problem found, one entry each. `targetsError` is these joined. */
+  readonly targetsProblems: string[];
   readonly hideDetailsBody: boolean;
   private readonly base: BaseEnv;
   private readonly filters: Filters;
@@ -313,18 +471,41 @@ export class BoundEnv {
     this.awaitErrors = base.awaitErrors;
     this.targets = base.targets;
     this.targetsError = base.targetsError;
+    this.targetsProblems = base.targetsProblems;
     this.hideDetailsBody = filters.hideDetailsBody;
   }
 
+  /**
+   * Builds the environment from the raw bindings. `CONFIG` is a whole config
+   * document and wins over the individual vars wherever it sets something;
+   * anything it omits still falls back to them, so the two can be mixed.
+   */
   static fromEnv(env: Env): BoundEnv {
-    const { targets, error } = parseTargets(env.TARGETS);
-    return new BoundEnv(
+    const { config, problems: configProblems } = parseConfig(env.CONFIG);
+
+    // Only consult TARGETS when CONFIG did not supply a routing table, so the
+    // two can never half-merge into a table nobody wrote.
+    const fromFile = config.targets;
+    if (fromFile && env.TARGETS && env.TARGETS.trim().length > 0) {
+      console.warn('Ignoring TARGETS: CONFIG supplies a "targets" table');
+    }
+    const fromVar = fromFile ? undefined : parseTargets(env.TARGETS);
+    const targets = fromFile ?? fromVar!.targets;
+    // CONFIG problems take precedence; a broken TARGETS is only reported when
+    // CONFIG itself is clean, as before.
+    const problems =
+      configProblems.length > 0 ? configProblems : (fromVar?.problems ?? []);
+
+    const base = new BoundEnv(
       {
-        githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET || undefined,
-        debugPaste: bool(env.DEBUG_PASTE),
-        awaitErrors: bool(env.AWAIT_ERRORS),
+        githubWebhookSecret:
+          config.githubWebhookSecret ??
+          (env.GITHUB_WEBHOOK_SECRET || undefined),
+        debugPaste: config.debugPaste ?? bool(env.DEBUG_PASTE),
+        awaitErrors: config.awaitErrors ?? bool(env.AWAIT_ERRORS),
         targets,
-        targetsError: error,
+        targetsError: problems.length > 0 ? problems.join('; ') : undefined,
+        targetsProblems: problems,
       },
       {
         ignoredBranchPattern: pattern(
@@ -338,6 +519,8 @@ export class BoundEnv {
         hideDetailsBody: bool(env.HIDE_DETAILS_BODY),
       },
     );
+
+    return config.defaults ? base.derive(config.defaults) : base;
   }
 
   /**

@@ -3,7 +3,12 @@ services:
         build: .
         image: worker
         environment:
+            # Whole config as JSON. Load it from a file at startup with:
+            #   CONFIG="$(cat disgit.config.json)" docker compose up -d
+            # Anything it sets wins over the individual vars below.
+            - CONFIG=${CONFIG:-}
             # JSON routing table for named routes (/<target>); see the README.
+            # Ignored when CONFIG supplies a "targets" table.
             - TARGETS=${TARGETS}
             # Only used by the legacy /<id>/<token> routes.
             - GITHUB_WEBHOOK_SECRET=${GITHUB_WEBHOOK_SECRET}

@@ -1092,7 +1092,7 @@ export default {
 
     const bound = BoundEnv.fromEnv(env);
     if (bound.targetsError) {
-      console.error(`Invalid TARGETS configuration: ${bound.targetsError}`);
+      console.error(`Invalid configuration: ${bound.targetsError}`);
     }
 
     return handleRequest(request, url, bound).catch(handleError);

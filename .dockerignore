@@ -16,3 +16,5 @@ helm-charts
 .idea
 coverage*
 test/
+disgit.config.json
+scripts/
